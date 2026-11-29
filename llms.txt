@@ -13,7 +13,7 @@
 - 出力：Markdown形式の議事録テキスト（POST /minutes → { transcript, minutes }）
 
 ## Constraints
-- ファイルサイズ上限：25MB
+- ファイルサイズ上限：1リクエスト 25MB（画面からは 200MB までブラウザで分割して処理）
 - 対応形式：mp3/mp4/wav/m4a
 - MVP段階のため話者分離・リアルタイム処理は非対応
 

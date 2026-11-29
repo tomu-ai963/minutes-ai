@@ -27,6 +27,18 @@ const SECRET_FIELDS = [
 const NOTION_URL_PREFIX = "https://www.notion.so/";
 const ALLOWED_EXT = ["mp3", "mp4", "wav", "m4a"];
 const MAX_SIZE = 25 * 1024 * 1024;
+// 25MB を超える音声は、ブラウザで 16kHz モノラルに変換し、約10分ごとの WAV に分けて /transcribe に送る。
+// 16kHz・16bit・モノラルの WAV は 32KB/秒なので、10分で約 19.2MB（Whisper の 25MB 上限に収まる）。
+// 分割前に音声全体をデコードしてメモリに載せるため、元ファイルの上限を設ける。
+const MAX_LONG_SIZE = 200 * 1024 * 1024;
+const CHUNK_SAMPLE_RATE = 16000;
+const CHUNK_SECONDS = 600;
+// 区切り位置は目標時刻の手前この秒数の範囲で、最も静かな箇所を選ぶ（単語の途中で切らないため）
+const SPLIT_SEARCH_SECONDS = 15;
+// Worker のレート制限（429）に当たったときの待ち時間と再試行回数
+const RATE_LIMIT_WAIT_MS = 30000;
+const RATE_LIMIT_RETRIES = 3;
+const WORKER_RATE_LIMIT_MSG = "リクエストが多すぎます";
 let selectedFile = null;
 // 入力モード: "audio"（音声ファイル → /minutes）/ "text"（文字起こしテキスト → /generate + /extract）
 let inputMode = "audio";
@@ -169,13 +181,22 @@ function pickFile(file) {
     selectedFile = null; $("runBtn").disabled = true; $("filename").textContent = "";
     return;
   }
-  if (file.size > MAX_SIZE) {
-    setStatus("ファイルサイズが上限（25MB）を超えています。", "err");
+  if (file.size > MAX_LONG_SIZE) {
+    setStatus("ファイルサイズが上限（200MB）を超えています。音声を短く分けるか、圧縮してください。", "err");
+    selectedFile = null; $("runBtn").disabled = true; $("filename").textContent = "";
+    return;
+  }
+  const isLong = file.size > MAX_SIZE;
+  if (isLong && !getOfflineAudioContext()) {
+    setStatus("このブラウザは 25MB を超える音声の分割に対応していません。最新の Chrome・Edge・Safari・Firefox をお使いください。", "err");
     selectedFile = null; $("runBtn").disabled = true; $("filename").textContent = "";
     return;
   }
   selectedFile = file;
-  $("filename").textContent = `選択中: ${file.name}（${(file.size / 1024 / 1024).toFixed(1)}MB）`;
+  const mb = (file.size / 1024 / 1024).toFixed(1);
+  $("filename").textContent = isLong
+    ? `選択中: ${file.name}（${mb}MB）— 25MB を超えるため、約10分ごとに分けて文字起こしします`
+    : `選択中: ${file.name}（${mb}MB）`;
   $("runBtn").disabled = false;
   setStatus("");
 }
@@ -300,29 +321,34 @@ async function runFromText() {
   }
 
   $("runBtn").disabled = true;
-  setStatus("議事録を生成しています…", "work", true);
+  try {
+    await generateFromTranscript(url, anthropicKey, transcript);
+  } catch (e) {
+    setStatus("通信に失敗しました。Worker の URL と CORS 設定をご確認ください。", "err");
+  } finally {
+    updateRunButton();
+  }
+}
 
+// 文字起こし済みテキストから /generate と /extract を並列に呼び、結果を表示する。
+// /minutes と同じ扱い：議事録生成の失敗を優先して表示し、抽出の失敗は空配列にする。
+// 通信失敗は例外として呼び出し元に返す。
+async function generateFromTranscript(url, anthropicKey, transcript) {
+  setStatus("議事録を生成しています…", "work", true);
   const post = (path) => fetch(url + path, {
     method: "POST",
     headers: { "content-type": "application/json", "x-anthropic-key": anthropicKey },
     body: JSON.stringify({ transcript }),
   }).then(async (resp) => ({ resp, data: await resp.json().catch(() => ({})) }));
 
-  try {
-    // /minutes と同じ扱い：議事録生成の失敗を優先して表示し、抽出の失敗は空配列にする
-    const [gen, ext] = await Promise.allSettled([post("/generate"), post("/extract")]);
-    if (gen.status === "rejected") throw gen.reason;
-    if (!gen.value.resp.ok) {
-      setStatus(gen.value.data.error || `エラーが発生しました（${gen.value.resp.status}）。`, "err");
-      return;
-    }
-    const items = ext.status === "fulfilled" && ext.value.resp.ok ? ext.value.data.action_items : [];
-    showResult(gen.value.data.minutes, transcript, items);
-  } catch (e) {
-    setStatus("通信に失敗しました。Worker の URL と CORS 設定をご確認ください。", "err");
-  } finally {
-    updateRunButton();
+  const [gen, ext] = await Promise.allSettled([post("/generate"), post("/extract")]);
+  if (gen.status === "rejected") throw gen.reason;
+  if (!gen.value.resp.ok) {
+    setStatus(gen.value.data.error || `エラーが発生しました（${gen.value.resp.status}）。`, "err");
+    return;
   }
+  const items = ext.status === "fulfilled" && ext.value.resp.ok ? ext.value.data.action_items : [];
+  showResult(gen.value.data.minutes, transcript, items);
 }
 
 /* ---- 議事録生成（音声ファイル → Worker の /minutes を呼ぶ） ---- */
@@ -335,6 +361,18 @@ async function runFromAudio() {
   if (!openaiKey) { setStatus("OpenAI APIキーを入力してください。", "err"); return; }
   if (!anthropicKey) { setStatus("Anthropic APIキーを入力してください。", "err"); return; }
   if (!selectedFile) { setStatus("音声ファイルを選択してください。", "err"); return; }
+
+  if (selectedFile.size > MAX_SIZE) {
+    $("runBtn").disabled = true;
+    try {
+      await runLongAudio(url, openaiKey, anthropicKey, selectedFile);
+    } catch (e) {
+      setStatus("通信に失敗しました。Worker の URL と CORS 設定をご確認ください。", "err");
+    } finally {
+      updateRunButton();
+    }
+    return;
+  }
 
   $("runBtn").disabled = true;
   setStatus("文字起こし・議事録を生成しています…（音声の長さによっては数分かかります）", "work", true);
@@ -361,6 +399,151 @@ async function runFromAudio() {
   } finally {
     updateRunButton();
   }
+}
+
+/* ---- 25MB を超える音声：分割して文字起こし ---- */
+function getOfflineAudioContext() {
+  return window.OfflineAudioContext || window.webkitOfflineAudioContext || null;
+}
+
+// 音声ファイルをデコードし、CHUNK_SAMPLE_RATE のモノラル波形（Float32Array）にする。
+// decodeAudioData は結果をコンテキストのサンプルレートにリサンプリングする。
+// ステレオはチャンネル0のバッファにその場で平均を書き込み、追加のメモリを確保しない。
+async function decodeToMono(file) {
+  const Ctx = getOfflineAudioContext();
+  const ctx = new Ctx(1, 1, CHUNK_SAMPLE_RATE);
+  const audio = await ctx.decodeAudioData(await file.arrayBuffer());
+  const mono = audio.getChannelData(0);
+  const n = audio.numberOfChannels;
+  if (n > 1) {
+    const others = [];
+    for (let c = 1; c < n; c++) others.push(audio.getChannelData(c));
+    for (let i = 0; i < mono.length; i++) {
+      let s = mono[i];
+      for (const ch of others) s += ch[i];
+      mono[i] = s / n;
+    }
+  }
+  return mono;
+}
+
+// 区切り位置（サンプル番号）の配列を返す。先頭は 0、末尾は length。
+// 各区間は CHUNK_SECONDS 以下で、区切りは目標時刻の手前 SPLIT_SEARCH_SECONDS の範囲で
+// 50ms 単位のエネルギーが最小の箇所にする。
+function findSplitPoints(samples, sampleRate) {
+  const length = samples.length;
+  const chunk = CHUNK_SECONDS * sampleRate;
+  const search = SPLIT_SEARCH_SECONDS * sampleRate;
+  const frame = Math.max(1, Math.round(sampleRate * 0.05));
+  const points = [0];
+  let start = 0;
+  while (length - start > chunk) {
+    const target = start + chunk;
+    let best = target;
+    let bestEnergy = Infinity;
+    for (let f = Math.max(start + 1, target - search); f + frame <= target; f += frame) {
+      let e = 0;
+      for (let i = f; i < f + frame; i++) e += samples[i] * samples[i];
+      if (e < bestEnergy) { bestEnergy = e; best = f + (frame >> 1); }
+    }
+    points.push(best);
+    start = best;
+  }
+  points.push(length);
+  return points;
+}
+
+// 区間がほぼ無音か（Whisper は無音に対して存在しない文を返すことがあるので送らない）
+function isSilent(samples, start, end) {
+  let sum = 0;
+  for (let i = start; i < end; i++) sum += samples[i] * samples[i];
+  return end <= start || Math.sqrt(sum / (end - start)) < 1e-4;
+}
+
+// 16bit PCM・モノラルの WAV を作る
+function encodeWav(samples, start, end, sampleRate) {
+  const n = end - start;
+  const buf = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, "RIFF"); v.setUint32(4, 36 + n * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, n * 2, true);
+  for (let i = 0; i < n; i++) {
+    const s = Math.max(-1, Math.min(1, samples[start + i]));
+    v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buf], { type: "audio/wav" });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 1区間を /transcribe に送る。Worker のレート制限（429）だけは待って再試行する。
+// OpenAI 側の 429（レート制限・残高不足）は再試行しない。
+// 戻り値: { text } または { error }。通信失敗は例外。
+async function transcribeChunk(url, openaiKey, blob, name, lang, onWait) {
+  for (let attempt = 0; ; attempt++) {
+    const fd = new FormData();
+    fd.append("file", blob, name);
+    if (lang) fd.append("language", lang);
+    const resp = await fetch(url + "/transcribe", {
+      method: "POST",
+      headers: { "x-openai-key": openaiKey },
+      body: fd,
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) return { text: String(data.transcript || "") };
+    const isWorkerRateLimit = resp.status === 429 && String(data.error || "").startsWith(WORKER_RATE_LIMIT_MSG);
+    if (isWorkerRateLimit && attempt < RATE_LIMIT_RETRIES) {
+      onWait(RATE_LIMIT_WAIT_MS);
+      await sleep(RATE_LIMIT_WAIT_MS);
+      continue;
+    }
+    return { error: data.error || `エラーが発生しました（${resp.status}）。` };
+  }
+}
+
+async function runLongAudio(url, openaiKey, anthropicKey, file) {
+  setStatus("音声を読み込んで分割しています…（長い音声は数十秒かかります）", "work", true);
+  let samples;
+  try {
+    samples = await decodeToMono(file);
+  } catch (e) {
+    setStatus("音声を読み込めませんでした。ファイルが壊れているか、このブラウザが対応していない形式・コーデックです。音声が長すぎてメモリが足りない場合もあります。", "err");
+    return;
+  }
+  const points = findSplitPoints(samples, CHUNK_SAMPLE_RATE);
+  const total = points.length - 1;
+  const lang = $("language").value;
+  const texts = [];
+  for (let i = 0; i < total; i++) {
+    const progress = `文字起こし中… ${i + 1} / ${total}（約10分ごとに分割）`;
+    setStatus(progress, "work", true);
+    if (isSilent(samples, points[i], points[i + 1])) continue;
+    const blob = encodeWav(samples, points[i], points[i + 1], CHUNK_SAMPLE_RATE);
+    const name = `part-${String(i + 1).padStart(2, "0")}.wav`;
+    const r = await transcribeChunk(url, openaiKey, blob, name, lang, (ms) =>
+      setStatus(`${progress} — リクエストが多いため ${ms / 1000} 秒待って再試行します`, "work", true));
+    if (r.error) {
+      setStatus(`${i + 1} / ${total} 番目の区間の文字起こしに失敗しました: ${r.error}`, "err");
+      return;
+    }
+    if (r.text.trim()) texts.push(r.text.trim());
+  }
+  samples = null;
+
+  const transcript = texts.join("\n");
+  if (!transcript) {
+    setStatus("音声から文字を認識できませんでした。", "err");
+    return;
+  }
+  if (transcript.length > MAX_TRANSCRIPT_CHARS) {
+    setStatus(`文字起こし結果が上限（${MAX_TRANSCRIPT_CHARS.toLocaleString()}文字）を超えたため、議事録を生成できません。音声を分けてお試しください。`, "err");
+    return;
+  }
+  await generateFromTranscript(url, anthropicKey, transcript);
 }
 
 /* ---- アクションアイテム表示 ---- */
