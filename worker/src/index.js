@@ -16,7 +16,7 @@
  *
  * エンドポイント:
  *   POST /transcribe  音声ファイル(multipart/form-data) → 文字起こしテキスト
- *   POST /generate    文字起こしテキスト(JSON) → Markdown 議事録
+ *   POST /generate    文字起こしテキスト(JSON) → Markdown 議事録（"stream": true で SSE）
  *   POST /minutes     /transcribe + /generate を一括実行（action_items 付き）
  *   POST /extract     文字起こし/議事録(JSON) → アクションアイテム JSON 配列
  *   POST /notify      議事録＋アクションアイテムを Notion 保存／Slack 通知
@@ -164,10 +164,116 @@ async function handleGenerate(request, origin) {
     return json({ error: "文字起こしテキストが空です。" }, 400, origin);
   }
 
+  if (body.stream === true) {
+    return streamMinutes(transcript, anthropicKey, body.model, origin);
+  }
+
   const result = await callClaude(transcript, anthropicKey, body.model);
   if (result.error) return json({ error: result.error }, result.status, origin);
 
   return json({ minutes: result.markdown }, 200, origin);
+}
+
+const MINUTES_LABELS = {
+  connect: "議事録生成APIへの接続に失敗しました。時間をおいて再度お試しください。",
+  failure: "議事録の生成に失敗しました",
+};
+const STREAM_FAILED_MSG = "議事録の生成中にエラーが発生しました。もう一度お試しください。";
+const EMPTY_MINUTES_MSG = "議事録の生成結果が空でした。もう一度お試しください。";
+
+// /generate の "stream": true。Anthropic のストリーミング応答を受け、簡略化した SSE で返す。
+//   event: delta  data: {"text": "..."}     生成されたテキストの断片
+//   event: done   data: {"minutes": "..."}  完了（全文。非ストリーミング時の minutes と同じ）
+//   event: error  data: {"error": "..."}    途中で失敗（日本語）
+// ストリーム開始前の失敗（キー不正・レート制限など）は、非ストリーミング時と同じ JSON エラーで返す。
+async function streamMinutes(transcript, anthropicKey, model, origin) {
+  let resp;
+  try {
+    resp = await fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: anthropicHeaders(anthropicKey),
+      body: JSON.stringify({ ...anthropicBody(buildMinutesPrompt(transcript), model), stream: true }),
+    });
+  } catch (e) {
+    return json({ error: MINUTES_LABELS.connect }, 502, origin);
+  }
+  if (!resp.ok || !resp.body) {
+    const r = await anthropicErrorResult(resp, MINUTES_LABELS);
+    return json({ error: r.error }, r.status, origin);
+  }
+
+  const { readable, writable } = new TransformStream();
+  pumpMinutesStream(resp.body, writable.getWriter());
+  return new Response(readable, {
+    status: 200,
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache",
+      ...corsHeaders(origin),
+    },
+  });
+}
+
+async function pumpMinutesStream(body, writer) {
+  const encoder = new TextEncoder();
+  const send = (event, data) => writer.write(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+  let full = "";
+  let finished = false;
+  try {
+    for await (const ev of parseSseEvents(body)) {
+      if (ev.type === "content_block_delta" && ev.delta && ev.delta.type === "text_delta" && ev.delta.text) {
+        full += ev.delta.text;
+        await send("delta", { text: ev.delta.text });
+      } else if (ev.type === "error") {
+        console.error(`[minutes-ai] anthropic stream error: ${(ev.error && ev.error.type) || "unknown"}`);
+        await send("error", { error: STREAM_FAILED_MSG });
+        finished = true;
+        break;
+      } else if (ev.type === "message_stop") {
+        const minutes = full.trim();
+        if (minutes) await send("done", { minutes });
+        else await send("error", { error: EMPTY_MINUTES_MSG });
+        finished = true;
+        break;
+      }
+    }
+    if (!finished) await send("error", { error: STREAM_FAILED_MSG });
+  } catch (err) {
+    console.error(`[minutes-ai] minutes stream failed: ${err && err.name ? err.name : "Error"}`);
+    try { await send("error", { error: STREAM_FAILED_MSG }); } catch {}
+  } finally {
+    try { await writer.close(); } catch {}
+  }
+}
+
+// SSE のバイト列から、各イベントの data（JSON）をオブジェクトとして順に返す
+async function* parseSseEvents(body) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value) buf += value;
+    // CRLF / CR を LF に揃える（"\r" がチャンク末尾で切れた場合は次のチャンクで処理する）
+    buf = buf.replace(/\r\n|\r(?!$)/g, "\n");
+    if (done) buf = buf.replace(/\r$/, "\n");
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      const data = block
+        .split("\n")
+        .filter((l) => l.startsWith("data:"))
+        .map((l) => l.slice(5).replace(/^ /, ""))
+        .join("\n");
+      if (!data) continue;
+      try {
+        yield JSON.parse(data);
+      } catch {
+        // 壊れたイベントは読み飛ばす
+      }
+    }
+    if (done) return;
+  }
 }
 
 // 文字起こし → 議事録生成を一括実行
@@ -359,31 +465,14 @@ async function callAnthropicMessages(prompt, anthropicKey, model, labels) {
   try {
     resp = await fetch("https://api.anthropic.com/v1/messages", {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": anthropicKey,
-        "anthropic-version": ANTHROPIC_VERSION,
-      },
-      body: JSON.stringify({
-        model: model || CLAUDE_MODEL,
-        max_tokens: 4096,
-        messages: [{ role: "user", content: prompt }],
-      }),
+      headers: anthropicHeaders(anthropicKey),
+      body: JSON.stringify(anthropicBody(prompt, model)),
     });
   } catch (e) {
     return { error: labels.connect, status: 502 };
   }
 
-  if (!resp.ok) {
-    const msg = await safeErrorMessage(resp);
-    if (resp.status === 401) {
-      return { error: "Anthropic APIキーが無効です。キーを確認してください。", status: 401 };
-    }
-    if (resp.status === 429) {
-      return { error: "Anthropic APIのレート制限です。時間をおいて再度お試しください。", status: 429 };
-    }
-    return { error: `${labels.failure}（${resp.status}）: ${msg}`, status: 502 };
-  }
+  if (!resp.ok) return anthropicErrorResult(resp, labels);
 
   const data = await resp.json();
   const text = (data.content || [])
@@ -394,14 +483,39 @@ async function callAnthropicMessages(prompt, anthropicKey, model, labels) {
   return { text };
 }
 
+function anthropicHeaders(anthropicKey) {
+  return {
+    "content-type": "application/json",
+    "x-api-key": anthropicKey,
+    "anthropic-version": ANTHROPIC_VERSION,
+  };
+}
+
+function anthropicBody(prompt, model) {
+  return {
+    model: model || CLAUDE_MODEL,
+    max_tokens: 4096,
+    messages: [{ role: "user", content: prompt }],
+  };
+}
+
+// Anthropic のエラー応答を { error, status } に変換する（エラー文は日本語）
+async function anthropicErrorResult(resp, labels) {
+  const msg = await safeErrorMessage(resp);
+  if (resp.status === 401) {
+    return { error: "Anthropic APIキーが無効です。キーを確認してください。", status: 401 };
+  }
+  if (resp.status === 429) {
+    return { error: "Anthropic APIのレート制限です。時間をおいて再度お試しください。", status: 429 };
+  }
+  return { error: `${labels.failure}（${resp.status}）: ${msg}`, status: 502 };
+}
+
 async function callClaude(transcript, anthropicKey, model) {
-  const r = await callAnthropicMessages(buildMinutesPrompt(transcript), anthropicKey, model, {
-    connect: "議事録生成APIへの接続に失敗しました。時間をおいて再度お試しください。",
-    failure: "議事録の生成に失敗しました",
-  });
+  const r = await callAnthropicMessages(buildMinutesPrompt(transcript), anthropicKey, model, MINUTES_LABELS);
   if (r.error) return r;
   if (!r.text) {
-    return { error: "議事録の生成結果が空でした。もう一度お試しください。", status: 502 };
+    return { error: EMPTY_MINUTES_MSG, status: 502 };
   }
   return { markdown: r.text };
 }
