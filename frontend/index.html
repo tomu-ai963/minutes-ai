@@ -81,15 +81,31 @@
       <p class="hint">※ APIキー・設定は <strong>このブラウザの localStorage</strong> にのみ保存され、サーバーには送信されません（API呼び出し時を除く）。保存済みのキーは画面に表示しません。変更するときだけ入力して「設定を保存」してください。</p>
     </section>
 
-    <!-- アップロード -->
+    <!-- 入力（音声ファイル / 文字起こしテキスト） -->
     <section class="card">
-      <h2>🎙️ 音声ファイル</h2>
+      <h2>🎙️ 入力</h2>
+      <div class="mode-tabs" role="tablist">
+        <button id="modeAudio" class="mode-tab active" role="tab" aria-selected="true" type="button">音声ファイル</button>
+        <button id="modeText" class="mode-tab" role="tab" aria-selected="false" type="button">文字起こしテキスト</button>
+      </div>
+      <div id="textPane" class="text-pane">
+        <label for="transcriptInput">文字起こしテキスト（Zoom・Teams・Meet などの文字起こしを貼り付け）</label>
+        <textarea id="transcriptInput" rows="12" placeholder="ここに会議の文字起こしを貼り付けてください"></textarea>
+        <div class="text-meta">
+          <button id="loadTextBtn" class="secondary" type="button">ファイルから読み込む（.txt / .vtt / .srt）</button>
+          <span id="charCount" class="hint"></span>
+        </div>
+        <input id="textFileInput" type="file" accept=".txt,.vtt,.srt,text/plain,text/vtt" hidden />
+        <p class="hint">音声の文字起こし（Whisper）を使わないので、OpenAI APIキーは不要です。.vtt / .srt はタイムスタンプを除いて読み込みます。</p>
+      </div>
+      <div id="audioPane">
       <div id="dropzone" class="dropzone">
         <strong>クリックして選択</strong> またはドラッグ＆ドロップ<br />
-        <span class="hint">対応形式: mp3 / mp4 / wav / m4a ・ 上限 25MB</span>
+        <span class="hint">対応形式: mp3 / mp4 / wav / m4a ・ 25MB を超える音声は約10分ごとに分けて文字起こし（200MB まで）</span>
         <div id="filename" class="filename"></div>
       </div>
       <input id="fileInput" type="file" accept=".mp3,.mp4,.wav,.m4a,audio/*,video/mp4" hidden />
+      </div>
       <div class="actions mt-16">
         <button id="runBtn" disabled>議事録を生成</button>
       </div>
@@ -104,7 +120,8 @@
         <button id="downloadBtn" class="secondary">Markdown をダウンロード</button>
         <button id="sendBtn" disabled>📤 Notion &amp; Slackに送る</button>
       </div>
-      <pre class="output" id="output"></pre>
+      <p class="hint">議事録はこの欄で直接編集できます。コピー・ダウンロード・Notion / Slack への送信には編集後の内容を使います。</p>
+      <textarea class="output minutes-editor" id="output" rows="20" spellcheck="false" aria-label="生成された議事録（編集可）"></textarea>
       <details>
         <summary>文字起こし全文を表示</summary>
         <pre class="output mt-10" id="transcript"></pre>

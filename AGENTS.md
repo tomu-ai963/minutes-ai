@@ -35,8 +35,13 @@ APIキーはリクエストヘッダーで渡します。サーバーには保�
 - レスポンス：`{ "transcript": "..." }`
 
 ### `POST /generate`（議事録生成のみ）
-- `application/json`：`{ "transcript": "...", "model"?: "..." }`、ヘッダー `x-anthropic-key`
+- `application/json`：`{ "transcript": "...", "model"?: "...", "stream"?: true }`、ヘッダー `x-anthropic-key`
 - レスポンス：`{ "minutes": "..." }`
+- `"stream": true`（真偽値の true のときだけ）で `text/event-stream` を返す：
+  - `event: delta` / `data: {"text": "..."}`：生成されたテキストの断片
+  - `event: done` / `data: {"minutes": "..."}`：完了。`minutes` は非ストリーミング時と同じ全文
+  - `event: error` / `data: {"error": "..."}`：途中で失敗（日本語）。このあとストリームは閉じる
+  - ストリーム開始前の失敗（キー未指定・不正、レート制限、接続失敗など）は非ストリーミング時と同じ JSON エラー（401 / 429 / 502 など）
 
 ### `POST /notify`（Notion 保存／Slack 通知）
 - `application/json`。API キーヘッダーは不要（連携トークンはボディで渡す）。
@@ -74,7 +79,7 @@ APIキーはリクエストヘッダーで渡します。サーバーには保�
 
 ## 制約（してはいけないこと・できないこと）
 詳細は `agents/capabilities.yaml` を参照。
-- 25MB を超えるファイルは処理しない。
+- 25MB を超えるファイルは処理しない（API は1リクエスト 25MB まで。長い音声はクライアント側で分割して `/transcribe` に送り、結合した文字起こしを `/generate`・`/extract` に渡す。公式画面はこの方式で 200MB まで対応）。
 - リアルタイム文字起こし、話者分離、Zoom/Teams/Meet 連携は MVP 段階では非対応。
 - API キーをサーバー側に保存しない。
 

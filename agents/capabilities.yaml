@@ -10,9 +10,9 @@ can:
 
 cannot:
   - リアルタイム文字起こし（MVP段階では非対応）
-  - Zoom/Teams/Meetとの直接連携（MVP段階では非対応）
+  - Zoom/Teams/Meetとの直接連携（MVP段階では非対応。文字起こしテキストの貼り付け・.vtt/.srt の読み込みは可）
   - 話者分離（MVP段階では非対応）
-  - 25MB以上のファイル処理
+  - 1リクエストで25MB以上のファイル処理（画面からは200MBまでブラウザで分割して処理）
 
 requires:
   - OpenAI APIキー（Whisper用）
