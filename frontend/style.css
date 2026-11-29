@@ -79,7 +79,7 @@ button.secondary:hover:not(:disabled) { background: var(--border); }
 #status.ok { color: var(--ok); }
 #status.work { color: var(--accent); }
 .output-wrap { display: none; }
-pre.output {
+.output {
   background: var(--panel-2);
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -91,6 +91,17 @@ pre.output {
   font-family: ui-monospace, "SF Mono", Consolas, monospace;
   font-size: .9rem;
 }
+textarea.output {
+  width: 100%;
+  box-sizing: border-box;
+  max-height: none;
+  min-height: 360px;
+  color: var(--text);
+  line-height: 1.6;
+  resize: vertical;
+}
+textarea.output[readonly] { opacity: .85; }
+#status .elapsed { margin-left: 8px; color: var(--muted); font-size: .85em; }
 details { margin-top: 14px; }
 summary { cursor: pointer; color: var(--muted); }
 .hint { font-size: .8rem; color: var(--muted); margin-top: -8px; margin-bottom: 14px; }

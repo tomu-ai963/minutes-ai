@@ -60,6 +60,12 @@
 ## 25MB を超える音声（2026-11-29）
 - フロントエンドで `OfflineAudioContext.decodeAudioData` により 16kHz モノラルにデコードし、約10分ごと（16bit WAV で約 18.3MB）に分けて `/transcribe` に順に送る。Worker は変更しない（1リクエスト 25MB の検証はそのまま）。
 - 区切りは目標時刻の手前 15 秒の範囲で 50ms 単位のエネルギーが最小の箇所（`findSplitPoints()`）。ほぼ無音の区間は送らない（Whisper が無音から存在しない文を返すのを避ける）。
-- 文字起こしを結合したあとは、テキスト入力と同じく `/generate` と `/extract` を並列に呼ぶ（`generateFromTranscript()`）。
+- 文字起こしを結合したあとは、テキスト入力と同じく `/generate`（ストリーミング）と `/extract` を並列に呼ぶ（`generateFromTranscript()`）。
 - Worker のレート制限（429・「リクエストが多すぎます」）は 30 秒待って最大 3 回再試行する。OpenAI 側の 429（レート制限・残高不足）は再試行しない。
-- 元ファイルは 200MB まで。音声全体をメモリに展開するため、長時間の音声は端末のメモリ次第で失敗することがある。25MB 以下は従来どおり `/minutes` を1回呼ぶ。
+- 元ファイルは 200MB まで。音声全体をメモリに展開するため、長時間の音声は端末のメモリ次第で失敗することがある。
+
+## 進み具合の表示・ストリーミング・議事録の編集（2026-11-29）
+- `POST /generate` に `"stream": true` を付けると SSE（`delta` / `done` / `error`）で返す（`streamMinutes()`）。ストリーム開始前の失敗は非ストリーミング時と同じ JSON エラー。途中の失敗は詳細を返さず日本語の `error` イベントにする（Anthropic のエラー種別のみログに出す）。
+- フロントエンドの音声入力は `/minutes` を使わず、`/transcribe` で文字起こし → `generateFromTranscript()`（`/generate` ストリーミング + `/extract`）の順に呼ぶ。段階（文字起こし中 / 議事録を生成中（N 文字）/ アクションアイテムを抽出中）と経過時間を表示し、生成中の議事録を出力欄に流し込む。`/minutes` は API 利用者向けに Worker に残す。
+- Worker が SSE を返さない（`content-type` が `text/event-stream` でない）ときは JSON として読む。フロントを先に公開しても旧 Worker で動く。
+- 出力欄は `<textarea>`。生成完了後は編集でき、コピー・Markdown ダウンロード・Notion / Slack 送信・送信タイトルは編集後の内容を使う。

@@ -170,6 +170,32 @@ function setStatus(msg, kind, busy) {
     el.appendChild(sp);
   }
   if (msg) el.appendChild(document.createTextNode(msg));
+  if (busy && busySince !== null) {
+    const t = document.createElement("span");
+    t.className = "elapsed";
+    t.textContent = formatElapsed();
+    el.appendChild(t);
+  }
+}
+
+/* ---- 経過時間（処理中のステータスの末尾に「経過 1:23」を出す） ---- */
+let busySince = null;
+let elapsedTimer = null;
+function formatElapsed() {
+  const sec = Math.floor((Date.now() - busySince) / 1000);
+  return `経過 ${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+}
+function startElapsed() {
+  busySince = Date.now();
+  elapsedTimer = setInterval(() => {
+    const t = document.querySelector("#status .elapsed");
+    if (t) t.textContent = formatElapsed();
+  }, 1000);
+}
+function stopElapsed() {
+  clearInterval(elapsedTimer);
+  elapsedTimer = null;
+  busySince = null;
 }
 
 /* ---- ファイル選択 ---- */
@@ -291,7 +317,8 @@ function loadTextFile(file) {
 
 /* ---- 生成結果の表示（音声・テキスト共通） ---- */
 function showResult(minutes, transcript, actionItems) {
-  $("output").textContent = minutes || "";
+  $("output").value = minutes || "";
+  $("output").readOnly = false;
   $("transcript").textContent = transcript || "";
   $("outputWrap").style.display = "block";
   currentActionItems = Array.isArray(actionItems) ? actionItems : [];
@@ -302,8 +329,13 @@ function showResult(minutes, transcript, actionItems) {
   $("outputWrap").scrollIntoView({ behavior: "smooth" });
 }
 
-function run() {
-  return inputMode === "text" ? runFromText() : runFromAudio();
+async function run() {
+  startElapsed();
+  try {
+    await (inputMode === "text" ? runFromText() : runFromAudio());
+  } finally {
+    stopElapsed();
+  }
 }
 
 /* ---- 議事録生成（文字起こしテキスト → /generate と /extract を並列に呼ぶ） ---- */
@@ -330,28 +362,101 @@ async function runFromText() {
   }
 }
 
-// 文字起こし済みテキストから /generate と /extract を並列に呼び、結果を表示する。
+// 文字起こし済みテキストから /generate（ストリーミング）と /extract を並列に呼び、結果を表示する。
 // /minutes と同じ扱い：議事録生成の失敗を優先して表示し、抽出の失敗は空配列にする。
+// Worker が SSE を返さない（ストリーミング非対応の旧版）ときは JSON として読む。
 // 通信失敗は例外として呼び出し元に返す。
 async function generateFromTranscript(url, anthropicKey, transcript) {
-  setStatus("議事録を生成しています…", "work", true);
-  const post = (path) => fetch(url + path, {
-    method: "POST",
-    headers: { "content-type": "application/json", "x-anthropic-key": anthropicKey },
-    body: JSON.stringify({ transcript }),
-  }).then(async (resp) => ({ resp, data: await resp.json().catch(() => ({})) }));
+  const headers = { "content-type": "application/json", "x-anthropic-key": anthropicKey };
+  const extractP = fetch(url + "/extract", { method: "POST", headers, body: JSON.stringify({ transcript }) })
+    .then(async (resp) => ({ resp, data: await resp.json().catch(() => ({})) }))
+    .catch(() => null);
 
-  const [gen, ext] = await Promise.allSettled([post("/generate"), post("/extract")]);
-  if (gen.status === "rejected") throw gen.reason;
-  if (!gen.value.resp.ok) {
-    setStatus(gen.value.data.error || `エラーが発生しました（${gen.value.resp.status}）。`, "err");
-    return;
+  // 生成中の議事録をそのまま出力欄に流し込む（完了までは編集不可）
+  const out = $("output");
+  minutesGenerated = false;
+  updateSendButton();
+  out.value = "";
+  out.readOnly = true;
+  $("transcript").textContent = transcript;
+  $("outputWrap").style.display = "block";
+  $("actionItemsWrap").style.display = "none";
+  const fail = (msg) => {
+    $("outputWrap").style.display = "none";
+    setStatus(msg, "err");
+  };
+  setStatus("議事録を生成しています…", "work", true);
+
+  let minutes;
+  try {
+    const resp = await fetch(url + "/generate", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ transcript, stream: true }),
+    });
+    const ctype = resp.headers.get("content-type") || "";
+    if (resp.ok && ctype.includes("text/event-stream") && resp.body) {
+      const r = await readMinutesStream(resp.body, (text) => {
+        out.value = text;
+        out.scrollTop = out.scrollHeight;
+        setStatus(`議事録を生成しています…（${text.length.toLocaleString()} 文字）`, "work", true);
+      });
+      if (r.error) { fail(r.error); return; }
+      minutes = r.minutes;
+    } else {
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) { fail(data.error || `エラーが発生しました（${resp.status}）。`); return; }
+      minutes = data.minutes;
+    }
+  } catch (e) {
+    $("outputWrap").style.display = "none";
+    throw e;
+  } finally {
+    out.readOnly = false;
   }
-  const items = ext.status === "fulfilled" && ext.value.resp.ok ? ext.value.data.action_items : [];
-  showResult(gen.value.data.minutes, transcript, items);
+
+  setStatus("アクションアイテムを抽出しています…", "work", true);
+  const ext = await extractP;
+  const items = ext && ext.resp.ok ? ext.data.action_items : [];
+  showResult(minutes, transcript, items);
 }
 
-/* ---- 議事録生成（音声ファイル → Worker の /minutes を呼ぶ） ---- */
+// Worker の SSE（delta / done / error）を読む。onText には途中までの全文を渡す。
+// 戻り値: { minutes } または { error }
+async function readMinutesStream(body, onText) {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = "";
+  let text = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (value) buf += value;
+    let idx;
+    while ((idx = buf.indexOf("\n\n")) >= 0) {
+      const block = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      let event = "message";
+      let data = "";
+      for (const line of block.split("\n")) {
+        if (line.startsWith("event:")) event = line.slice(6).trim();
+        else if (line.startsWith("data:")) data += line.slice(5).replace(/^ /, "");
+      }
+      let payload;
+      try { payload = JSON.parse(data); } catch { continue; }
+      if (event === "delta" && typeof payload.text === "string") {
+        text += payload.text;
+        onText(text);
+      } else if (event === "done") {
+        return { minutes: String(payload.minutes || text) };
+      } else if (event === "error") {
+        return { error: String(payload.error || "議事録の生成中にエラーが発生しました。") };
+      }
+    }
+    if (done) return { error: "議事録の生成が途中で終了しました。もう一度お試しください。" };
+  }
+}
+
+/* ---- 議事録生成（音声ファイル → /transcribe で文字起こし → generateFromTranscript） ---- */
+// 文字起こしと議事録生成を分けて呼ぶことで、いまどの段階か・生成中の議事録を画面に出せる。
 async function runFromAudio() {
   const url = getWorkerUrl();
   if (!url) return;
@@ -362,39 +467,23 @@ async function runFromAudio() {
   if (!anthropicKey) { setStatus("Anthropic APIキーを入力してください。", "err"); return; }
   if (!selectedFile) { setStatus("音声ファイルを選択してください。", "err"); return; }
 
-  if (selectedFile.size > MAX_SIZE) {
-    $("runBtn").disabled = true;
-    try {
-      await runLongAudio(url, openaiKey, anthropicKey, selectedFile);
-    } catch (e) {
-      setStatus("通信に失敗しました。Worker の URL と CORS 設定をご確認ください。", "err");
-    } finally {
-      updateRunButton();
-    }
-    return;
-  }
-
   $("runBtn").disabled = true;
-  setStatus("文字起こし・議事録を生成しています…（音声の長さによっては数分かかります）", "work", true);
-
-  const fd = new FormData();
-  fd.append("file", selectedFile);
-  const lang = $("language").value;
-  if (lang) fd.append("language", lang);
-
   try {
-    const resp = await fetch(url + "/minutes", {
-      method: "POST",
-      headers: { "x-openai-key": openaiKey, "x-anthropic-key": anthropicKey },
-      body: fd,
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      setStatus(data.error || `エラーが発生しました（${resp.status}）。`, "err");
+    const transcript = selectedFile.size > MAX_SIZE
+      ? await transcribeLongAudio(url, openaiKey, selectedFile)
+      : await transcribeAudio(url, openaiKey, selectedFile);
+    if (transcript === null) return;
+    if (!transcript) {
+      setStatus("音声から文字を認識できませんでした。", "err");
       return;
     }
-    showResult(data.minutes, data.transcript, data.action_items);
+    if (transcript.length > MAX_TRANSCRIPT_CHARS) {
+      setStatus(`文字起こし結果が上限（${MAX_TRANSCRIPT_CHARS.toLocaleString()}文字）を超えたため、議事録を生成できません。音声を分けてお試しください。`, "err");
+      return;
+    }
+    await generateFromTranscript(url, anthropicKey, transcript);
   } catch (e) {
+    $("output").readOnly = false;
     setStatus("通信に失敗しました。Worker の URL と CORS 設定をご確認ください。", "err");
   } finally {
     updateRunButton();
@@ -505,14 +594,31 @@ async function transcribeChunk(url, openaiKey, blob, name, lang, onWait) {
   }
 }
 
-async function runLongAudio(url, openaiKey, anthropicKey, file) {
+const rateLimitWaitStatus = (progress) => (ms) =>
+  setStatus(`${progress} — リクエストが多いため ${ms / 1000} 秒待って再試行します`, "work", true);
+
+// 25MB 以下：ファイルをそのまま /transcribe に送る。
+// 戻り値: 文字起こし（trim 済み）。失敗時はステータスにエラーを出して null。
+async function transcribeAudio(url, openaiKey, file) {
+  const progress = "文字起こし中…（音声の長さによっては数分かかります）";
+  setStatus(progress, "work", true);
+  const r = await transcribeChunk(url, openaiKey, file, file.name, $("language").value, rateLimitWaitStatus(progress));
+  if (r.error) {
+    setStatus(r.error, "err");
+    return null;
+  }
+  return r.text.trim();
+}
+
+// 25MB 超：分割して順に /transcribe に送り、結合する。戻り値は transcribeAudio と同じ。
+async function transcribeLongAudio(url, openaiKey, file) {
   setStatus("音声を読み込んで分割しています…（長い音声は数十秒かかります）", "work", true);
   let samples;
   try {
     samples = await decodeToMono(file);
   } catch (e) {
     setStatus("音声を読み込めませんでした。ファイルが壊れているか、このブラウザが対応していない形式・コーデックです。音声が長すぎてメモリが足りない場合もあります。", "err");
-    return;
+    return null;
   }
   const points = findSplitPoints(samples, CHUNK_SAMPLE_RATE);
   const total = points.length - 1;
@@ -524,26 +630,14 @@ async function runLongAudio(url, openaiKey, anthropicKey, file) {
     if (isSilent(samples, points[i], points[i + 1])) continue;
     const blob = encodeWav(samples, points[i], points[i + 1], CHUNK_SAMPLE_RATE);
     const name = `part-${String(i + 1).padStart(2, "0")}.wav`;
-    const r = await transcribeChunk(url, openaiKey, blob, name, lang, (ms) =>
-      setStatus(`${progress} — リクエストが多いため ${ms / 1000} 秒待って再試行します`, "work", true));
+    const r = await transcribeChunk(url, openaiKey, blob, name, lang, rateLimitWaitStatus(progress));
     if (r.error) {
       setStatus(`${i + 1} / ${total} 番目の区間の文字起こしに失敗しました: ${r.error}`, "err");
-      return;
+      return null;
     }
     if (r.text.trim()) texts.push(r.text.trim());
   }
-  samples = null;
-
-  const transcript = texts.join("\n");
-  if (!transcript) {
-    setStatus("音声から文字を認識できませんでした。", "err");
-    return;
-  }
-  if (transcript.length > MAX_TRANSCRIPT_CHARS) {
-    setStatus(`文字起こし結果が上限（${MAX_TRANSCRIPT_CHARS.toLocaleString()}文字）を超えたため、議事録を生成できません。音声を分けてお試しください。`, "err");
-    return;
-  }
-  await generateFromTranscript(url, anthropicKey, transcript);
+  return texts.join("\n");
 }
 
 /* ---- アクションアイテム表示 ---- */
@@ -644,7 +738,7 @@ function updateSendButton() {
 
 // 議事録の先頭の見出し行（# ...）からタイトルを抽出。無ければ日付ベースで生成。
 function deriveTitle() {
-  const md = $("output").textContent || "";
+  const md = $("output").value || "";
   const m = md.match(/^#\s+(.+)$/m);
   if (m && m[1].trim()) return m[1].trim();
   const d = new Date();
@@ -669,7 +763,7 @@ async function sendToIntegrations() {
   }
 
   const payload = {
-    minutes: $("output").textContent || "",
+    minutes: $("output").value || "",
     action_items: currentActionItems,
     title: deriveTitle(),
     notion: {
@@ -746,7 +840,7 @@ async function sendToIntegrations() {
 
 /* ---- コピー / ダウンロード ---- */
 async function copyOutput() {
-  const text = $("output").textContent;
+  const text = $("output").value;
   try {
     await navigator.clipboard.writeText(text);
     setStatus("議事録をコピーしました。", "ok");
@@ -755,7 +849,7 @@ async function copyOutput() {
   }
 }
 function downloadOutput() {
-  const text = $("output").textContent;
+  const text = $("output").value;
   const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
   downloadBlob(new Blob([text], { type: "text/markdown;charset=utf-8" }), `議事録_${stamp}.md`);
 }

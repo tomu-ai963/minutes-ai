@@ -120,7 +120,8 @@
         <button id="downloadBtn" class="secondary">Markdown をダウンロード</button>
         <button id="sendBtn" disabled>📤 Notion &amp; Slackに送る</button>
       </div>
-      <pre class="output" id="output"></pre>
+      <p class="hint">議事録はこの欄で直接編集できます。コピー・ダウンロード・Notion / Slack への送信には編集後の内容を使います。</p>
+      <textarea class="output minutes-editor" id="output" rows="20" spellcheck="false" aria-label="生成された議事録（編集可）"></textarea>
       <details>
         <summary>文字起こし全文を表示</summary>
         <pre class="output mt-10" id="transcript"></pre>
