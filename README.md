@@ -2,6 +2,7 @@
 
 BYOK（Bring Your Own Key）モデルの **AI議事録自動生成ツール**。
 音声ファイルをアップロードするだけで、文字起こし → 構造化された議事録（Markdown）を生成します。
+Zoom・Teams・Meet などの文字起こしテキストを貼り付けて議事録を作ることもできます。
 
 - **Frontend**：静的サイト（`index.html` + `app.js` + `style.css`。GitHub Pages）
 - **Backend**：Cloudflare Workers
@@ -90,10 +91,12 @@ Worker は議事録を保存しません（BYOK の性質を維持するため�
 ### 3. 使い方
 1. 公開した画面を開く。
 2. **設定**に以下を入力して「設定を保存」：
-   - OpenAI APIキー / Anthropic APIキー
+   - OpenAI APIキー / Anthropic APIキー（文字起こしテキストから作るだけなら Anthropic APIキーのみで可）
    - （任意）Worker エンドポイント URL（空欄なら既定の Worker）
    - （任意）音声の言語
-3. 音声ファイル（mp3/mp4/wav/m4a・25MB以下）を選択。
+3. 入力を選ぶ：
+   - **音声ファイル**：mp3/mp4/wav/m4a・25MB以下を選択（Whisper で文字起こし → `/minutes`）
+   - **文字起こしテキスト**：テキストを貼り付けるか、.txt / .vtt / .srt を読み込む（最大 100,000 文字。.vtt / .srt はタイムスタンプを除き、Teams の話者名は「話者名: 発言」にする）。`/generate` と `/extract` を並列に呼ぶ
 4. **「議事録を生成」**をクリック。
 5. 生成された議事録を**コピー**または **Markdown ダウンロード**。
 
@@ -119,7 +122,8 @@ Worker は議事録を保存しません（BYOK の性質を維持するため�
 ## 制約（MVP）
 - ファイルサイズ上限：**25MB**（Whisper API の制限）
 - 対応形式：**mp3 / mp4 / wav / m4a**
-- 非対応：リアルタイム文字起こし／話者分離／Zoom・Teams・Meet 連携
+- 文字起こしテキストの上限：**100,000 文字**（フロントエンドで検証）
+- 非対応：リアルタイム文字起こし／話者分離／Zoom・Teams・Meet との直接連携（文字起こしテキストの貼り付け・.vtt / .srt の読み込みは可）
 - 認証：なし
 
 ---

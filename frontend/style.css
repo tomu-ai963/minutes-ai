@@ -155,3 +155,35 @@ label.check input { width: auto; margin: 0; }
 .mb-14 { margin-bottom: 14px; }
 .key-state { margin-top: -8px; }
 .key-state.set { color: var(--ok); }
+
+/* ---- 入力モード（音声ファイル / 文字起こしテキスト） ---- */
+.mode-tabs { display: flex; gap: 0; margin-bottom: 16px; border-bottom: 1px solid var(--border); }
+.mode-tab {
+  background: transparent;
+  color: var(--muted);
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 8px 16px;
+  margin-bottom: -1px;
+}
+.mode-tab:hover:not(:disabled) { background: transparent; color: var(--text); }
+.mode-tab.active { color: var(--text); border-bottom-color: var(--accent); }
+.text-pane { display: none; }
+textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font: inherit;
+  font-size: .9rem;
+  line-height: 1.6;
+  resize: vertical;
+  margin-bottom: 10px;
+}
+.text-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+.text-meta .hint { margin: 0; }
+.text-meta .hint.over { color: var(--danger); }

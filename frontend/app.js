@@ -28,6 +28,12 @@ const NOTION_URL_PREFIX = "https://www.notion.so/";
 const ALLOWED_EXT = ["mp3", "mp4", "wav", "m4a"];
 const MAX_SIZE = 25 * 1024 * 1024;
 let selectedFile = null;
+// 入力モード: "audio"（音声ファイル → /minutes）/ "text"（文字起こしテキスト → /generate + /extract）
+let inputMode = "audio";
+// 貼り付けテキストの上限（文字数）。プロンプトと合わせてモデルのコンテキストに収まる範囲に抑える。
+const MAX_TRANSCRIPT_CHARS = 100000;
+const TEXT_FILE_EXT = ["txt", "vtt", "srt"];
+const MAX_TEXT_FILE_SIZE = 2 * 1024 * 1024;
 // 直近に生成されたアクションアイテム（/minutes レスポンスから自動セット）
 let currentActionItems = [];
 let minutesGenerated = false;
@@ -174,8 +180,153 @@ function pickFile(file) {
   setStatus("");
 }
 
-/* ---- 議事録生成（Worker の /minutes を呼ぶ） ---- */
-async function run() {
+/* ---- 入力モードの切り替え ---- */
+function setInputMode(mode) {
+  inputMode = mode === "text" ? "text" : "audio";
+  const isText = inputMode === "text";
+  $("modeAudio").classList.toggle("active", !isText);
+  $("modeText").classList.toggle("active", isText);
+  $("modeAudio").setAttribute("aria-selected", String(!isText));
+  $("modeText").setAttribute("aria-selected", String(isText));
+  $("audioPane").style.display = isText ? "none" : "block";
+  $("textPane").style.display = isText ? "block" : "none";
+  setStatus("");
+  updateRunButton();
+}
+
+function updateRunButton() {
+  if (inputMode === "text") {
+    const len = $("transcriptInput").value.trim().length;
+    $("runBtn").disabled = len === 0 || len > MAX_TRANSCRIPT_CHARS;
+  } else {
+    $("runBtn").disabled = !selectedFile;
+  }
+}
+
+function updateCharCount() {
+  const len = $("transcriptInput").value.trim().length;
+  const el = $("charCount");
+  el.textContent = `${len.toLocaleString()} / ${MAX_TRANSCRIPT_CHARS.toLocaleString()} 文字`;
+  el.classList.toggle("over", len > MAX_TRANSCRIPT_CHARS);
+  updateRunButton();
+}
+
+/* ---- 字幕ファイル（.vtt / .srt）からテキストだけを取り出す ---- */
+// タイムスタンプ行（-->）のあるブロックだけを本文として扱い、ヘッダー・NOTE・STYLE・キュー番号は落とす。
+// Teams の <v 話者名>…</v> は「話者名: …」にし、同じ話者が続く行は1行にまとめる。
+function subtitleToText(raw) {
+  const blocks = String(raw).replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").split(/\n\s*\n/);
+  const out = [];
+  let lastSpeaker = null;
+  for (const block of blocks) {
+    const lines = block.split("\n");
+    const ts = lines.findIndex((l) => l.includes("-->"));
+    if (ts < 0) continue;
+    for (const line of lines.slice(ts + 1)) {
+      let speaker = null;
+      let text = line.replace(/<v(?:\.[^\s>]*)?\s+([^>]+)>/g, (_, name) => {
+        speaker = name.trim();
+        return "";
+      });
+      text = text.replace(/<[^>]*>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&").trim();
+      if (!text) continue;
+      if (speaker && speaker === lastSpeaker && out.length) {
+        out[out.length - 1] += " " + text;
+      } else {
+        out.push(speaker ? `${speaker}: ${text}` : text);
+        lastSpeaker = speaker;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+function loadTextFile(file) {
+  if (!file) return;
+  const ext = file.name.includes(".") ? file.name.split(".").pop().toLowerCase() : "";
+  if (!TEXT_FILE_EXT.includes(ext)) {
+    setStatus("非対応のファイル形式です。対応形式: .txt / .vtt / .srt", "err");
+    return;
+  }
+  if (file.size > MAX_TEXT_FILE_SIZE) {
+    setStatus("テキストファイルが大きすぎます（上限 2MB）。", "err");
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    const raw = String(reader.result || "");
+    const text = ext === "txt" ? raw.replace(/^\uFEFF/, "") : subtitleToText(raw);
+    if (!text.trim()) {
+      setStatus("ファイルから文字起こしテキストを読み取れませんでした。", "err");
+      return;
+    }
+    $("transcriptInput").value = text;
+    updateCharCount();
+    setStatus(`${file.name} を読み込みました。`, "ok");
+  };
+  reader.onerror = () => setStatus("ファイルの読み込みに失敗しました。", "err");
+  reader.readAsText(file, "utf-8");
+}
+
+/* ---- 生成結果の表示（音声・テキスト共通） ---- */
+function showResult(minutes, transcript, actionItems) {
+  $("output").textContent = minutes || "";
+  $("transcript").textContent = transcript || "";
+  $("outputWrap").style.display = "block";
+  currentActionItems = Array.isArray(actionItems) ? actionItems : [];
+  renderActionItems(currentActionItems);
+  minutesGenerated = true;
+  updateSendButton();
+  setStatus("議事録を生成しました。", "ok");
+  $("outputWrap").scrollIntoView({ behavior: "smooth" });
+}
+
+function run() {
+  return inputMode === "text" ? runFromText() : runFromAudio();
+}
+
+/* ---- 議事録生成（文字起こしテキスト → /generate と /extract を並列に呼ぶ） ---- */
+async function runFromText() {
+  const url = getWorkerUrl();
+  if (!url) return;
+  const anthropicKey = secretValue(SECRET_FIELDS[1]);
+  const transcript = $("transcriptInput").value.trim();
+
+  if (!anthropicKey) { setStatus("Anthropic APIキーを入力してください。", "err"); return; }
+  if (!transcript) { setStatus("文字起こしテキストを入力してください。", "err"); return; }
+  if (transcript.length > MAX_TRANSCRIPT_CHARS) {
+    setStatus(`文字起こしテキストが上限（${MAX_TRANSCRIPT_CHARS.toLocaleString()}文字）を超えています。`, "err");
+    return;
+  }
+
+  $("runBtn").disabled = true;
+  setStatus("議事録を生成しています…", "work", true);
+
+  const post = (path) => fetch(url + path, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-anthropic-key": anthropicKey },
+    body: JSON.stringify({ transcript }),
+  }).then(async (resp) => ({ resp, data: await resp.json().catch(() => ({})) }));
+
+  try {
+    // /minutes と同じ扱い：議事録生成の失敗を優先して表示し、抽出の失敗は空配列にする
+    const [gen, ext] = await Promise.allSettled([post("/generate"), post("/extract")]);
+    if (gen.status === "rejected") throw gen.reason;
+    if (!gen.value.resp.ok) {
+      setStatus(gen.value.data.error || `エラーが発生しました（${gen.value.resp.status}）。`, "err");
+      return;
+    }
+    const items = ext.status === "fulfilled" && ext.value.resp.ok ? ext.value.data.action_items : [];
+    showResult(gen.value.data.minutes, transcript, items);
+  } catch (e) {
+    setStatus("通信に失敗しました。Worker の URL と CORS 設定をご確認ください。", "err");
+  } finally {
+    updateRunButton();
+  }
+}
+
+/* ---- 議事録生成（音声ファイル → Worker の /minutes を呼ぶ） ---- */
+async function runFromAudio() {
   const url = getWorkerUrl();
   if (!url) return;
   const openaiKey = secretValue(SECRET_FIELDS[0]);
@@ -204,20 +355,11 @@ async function run() {
       setStatus(data.error || `エラーが発生しました（${resp.status}）。`, "err");
       return;
     }
-    $("output").textContent = data.minutes || "";
-    $("transcript").textContent = data.transcript || "";
-    $("outputWrap").style.display = "block";
-    // アクションアイテムを保持・表示する
-    currentActionItems = Array.isArray(data.action_items) ? data.action_items : [];
-    renderActionItems(currentActionItems);
-    minutesGenerated = true;
-    updateSendButton();
-    setStatus("議事録を生成しました。", "ok");
-    $("outputWrap").scrollIntoView({ behavior: "smooth" });
+    showResult(data.minutes, data.transcript, data.action_items);
   } catch (e) {
     setStatus("通信に失敗しました。Worker の URL と CORS 設定をご確認ください。", "err");
   } finally {
-    $("runBtn").disabled = false;
+    updateRunButton();
   }
 }
 
@@ -461,5 +603,17 @@ function init() {
     dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove("drag"); })
   );
   dz.addEventListener("drop", (e) => pickFile(e.dataTransfer.files[0]));
+
+  // 文字起こしテキスト入力
+  $("modeAudio").addEventListener("click", () => setInputMode("audio"));
+  $("modeText").addEventListener("click", () => setInputMode("text"));
+  $("transcriptInput").addEventListener("input", updateCharCount);
+  $("loadTextBtn").addEventListener("click", () => $("textFileInput").click());
+  $("textFileInput").addEventListener("change", (e) => {
+    loadTextFile(e.target.files[0]);
+    e.target.value = "";
+  });
+  updateCharCount();
+  setInputMode("audio");
 }
 init();
