@@ -1,9 +1,9 @@
 # 残課題バックログ（Medium 5 件・Low 5 件）
 
 出典: Notion「minutes-ai 設計・実装レビュー（Fable 5, 2026-07-04）」。
-High の H-1（/notify の SSRF）・H-2（レート制限）は main に反映済み（PR #1、`5354ca5`）。**2026-10-20 デプロイ済み**。
+High の H-1（/notify の SSRF）・H-2（レート制限）は main に反映済み（PR #1、`5354ca5`）。
 
-**対応状況（2026-10-19、ブランチ `claude/p1-medium-low`）**: M-5 / M-1 / M-3 / M-4 / L-2 / L-3 / L-4 / L-5 を対応済み（各項目の ✅ とコミットを参照）。L-1 は現状維持、M-2 は要判断のため未着手。
+**対応状況**: M-1〜M-5 / L-2〜L-5 はすべて対応済み（各項目の ✅ とコミットを参照）。L-1 は現状維持（対応しない）。
 
 - 行番号はレビュー時点のもので、ずれている。「現在位置」は 2026-10-12 に main `021305c` で確認した `worker/src/index.js` の位置
 - 検証: CI（`.github/workflows/ci.yml`）は worker の `npm run typecheck`（`tsc --checkJs`）と `npm test`（vitest）
